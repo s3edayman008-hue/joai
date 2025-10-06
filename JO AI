@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JO AI - ملف واحد (مايك قوي)</title>
+  <style>
+:root { --bg: #0f1226; --panel: #171a34; --text: #eaeaf7; --muted: #a9acd3; --accent: #7c3aed; --accent-2: #a78bfa; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background: radial-gradient(1000px 600px at 80% -20%, rgba(124,58,237,.25), transparent), var(--bg); color: var(--text); }
+.topbar { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background:rgba(23,26,52,.8); border-bottom:1px solid rgba(255,255,255,.06); }
+.brand { font-weight:800; color: var(--accent-2); }
+.controls { display:flex; gap:8px; }
+.control { background:#212557; color:var(--text); border:1px solid rgba(255,255,255,.08); padding:8px 12px; border-radius:10px; cursor:pointer; }
+.control.active { outline:2px solid var(--accent); background:#262a69; }
+.container { display:grid; grid-template-columns:1fr 1.2fr; gap:12px; padding:12px; height:calc(100vh - 72px); }
+.left { display:flex; flex-direction:column; gap:12px; }
+#localVideo, #screenVideo { width:100%; aspect-ratio:16/9; border-radius:12px; background:#0b0d20; border:1px solid rgba(255,255,255,.06); }
+.right { display:grid; grid-template-rows:1fr auto auto; gap:10px; }
+.chat { background:var(--panel); border:1px solid rgba(255,255,255,.06); border-radius:12px; overflow-y:auto; padding:12px; }
+.message { display:flex; gap:8px; margin:8px 0; }
+.message.user { justify-content:flex-end; }
+.bubble { max-width:80%; padding:10px 12px; border-radius:12px; }
+.user .bubble { background:#1f234a; border:1px solid rgba(255,255,255,.08); }
+.assistant .bubble { background:#2a2f68; border:1px solid rgba(124,58,237,.35); }
+.composer { display:flex; gap:8px; }
+input#userInput { flex:1; padding:12px; border-radius:10px; border:1px solid rgba(255,255,255,.08); background:#1b1e3f; color:var(--text); }
+button#sendBtn, .secondary { background:var(--accent); color:white; border:none; padding:10px 14px; border-radius:10px; cursor:pointer; }
+.footer { padding:8px 12px; color: var(--muted); text-align:center; }
+.hint { color: var(--muted); font-size:12px; }
+.screen-share.hidden { display: none; }
+@media(max-width:960px){ .container { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">JO AI</div>
+    <div class="controls">
+      <button id="btnMic" class="control">🎤 المايك (تشغيل/إيقاف)</button>
+      <button id="btnCam" class="control">📷 الكاميرا</button>
+      <button id="btnShare" class="control">🖥️ مشاركة الشاشة</button>
+    </div>
+  </header>
+  <main class="container">
+    <section class="left">
+      <video id="localVideo" autoplay playsinline muted></video>
+      <div id="screenShareContainer" class="screen-share hidden">
+        <video id="screenVideo" autoplay playsinline></video>
+        <button id="stopShare" class="secondary">إيقاف المشاركة</button>
+      </div>
+    </section>
+    <section class="right">
+      <div id="chat" class="chat"></div>
+      <div class="composer">
+        <input id="userInput" type="text" placeholder="اكتب رسالتك هنا..." />
+        <button id="sendBtn">إرسال</button>
+      </div>
+      <div class="hint">نصيحة: شغّل الصفحة عبر http://localhost أو HTTPS ليعمل المايك/الشاشة بثبات.</div>
+    </section>
+  </main>
+  <footer class="footer">نسخة ملف واحد مع تقوية المايك (STT) وإعادة المحاولة التلقائية.</footer>
+
+  <script>
+// Elements
+const chat = document.getElementById('chat');
+const input = document.getElementById('userInput');
+const sendBtn = document.getElementById('sendBtn');
+const btnMic = document.getElementById('btnMic');
+const btnCam = document.getElementById('btnCam');
+const btnShare = document.getElementById('btnShare');
+const localVideo = document.getElementById('localVideo');
+const screenVideo = document.getElementById('screenVideo');
+const screenShareContainer = document.getElementById('screenShareContainer');
+const stopShare = document.getElementById('stopShare');
+
+// Streams
+let micStream = null; let camStream = null; let screenStream = null;
+
+// STT/TTS supports
+const supportsSTT = 'webkitSpeechRecognition' in window || 'SpeechRecognition' in window;
+const supportsTTS = 'speechSynthesis' in window;
+let recognition = null;
+let sttActive = false;
+let sttLangs = ['ar-SA', 'ar', 'en-US'];
+let currentLangIdx = 0;
+let userGesture = false; // required by some browsers
+
+// Chat helpers
+function addMessage(role, text) {
+  const div = document.createElement('div'); div.className = `message ${role}`;
+  const bubble = document.createElement('div'); bubble.className = 'bubble'; bubble.textContent = text;
+  div.appendChild(bubble); chat.appendChild(div); chat.scrollTop = chat.scrollHeight;
+}
+function assistantReply(text) {
+  addMessage('assistant', text);
+  if (supportsTTS) {
+    const utter = new SpeechSynthesisUtterance(text);
+    const voices = speechSynthesis.getVoices();
+    const chosen = voices.find(v => /ar/i.test(v.lang)) || voices[0];
+    if (chosen) utter.voice = chosen; utter.rate = 1.0; speechSynthesis.cancel(); speechSynthesis.speak(utter);
+  }
+}
+function placeholderAIResponse(userText) {
+  if (!userText.trim()) return 'يرجى كتابة رسالة أو التحدث عبر المايك.';
+  const tips = ['تم! ماذا تريد أن نفعل بعد ذلك؟','أفهمك. هل ترغب في تمكين الكاميرا أو مشاركة الشاشة الآن؟','يمكنك الضغط على 🎤 للتحدث وسأحوله إلى نص.'];
+  const hint = tips[Math.floor(Math.random() * tips.length)];
+  return `رد سريع: "${userText}". ${hint}`;
+}
+
+sendBtn.addEventListener('click', () => { userGesture = true; const text = input.value; if (!text) return; addMessage('user', text); input.value=''; assistantReply(placeholderAIResponse(text)); });
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendBtn.click(); });
+
+// Permissions
+async function ensureMicPermission() {
+  try {
+    if (!micStream) { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    return true;
+  } catch (e) {
+    assistantReply('لا أستطيع الوصول للمايك. امنح الإذن من إعدادات الموقع/المتصفح ثم أعد المحاولة.');
+    return false;
+  }
+}
+
+// Recognition factory
+function createRecognition() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) return null;
+  const rec = new SpeechRecognition();
+  rec.lang = sttLangs[currentLangIdx] || 'ar-SA';
+  rec.interimResults = true;
+  rec.continuous = false; // short sessions
+
+  rec.onresult = (event) => {
+    let finalTranscript = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const res = event.results[i]; if (res.isFinal) finalTranscript += res[0].transcript;
+    }
+    if (finalTranscript) {
+      addMessage('user', finalTranscript);
+      assistantReply(placeholderAIResponse(finalTranscript));
+    }
+  };
+
+  rec.onerror = (e) => {
+    console.warn('STT error:', e.error);
+    let msg = 'حدث خطأ أثناء التعرف على الصوت.';
+    if (e.error === 'no-speech') {
+      msg = 'لم أسمع أي صوت. اقترب من المايك أو تجنب الضوضاء.';
+      autoRetrySTT(1000);
+    } else if (e.error === 'audio-capture') {
+      msg = 'لا يوجد مايك متاح. اختر الميكروفون الصحيح ومنح الإذن.';
+    } else if (e.error === 'not-allowed') {
+      msg = 'تم رفض الإذن. من رمز القفل في العنوان: Site settings > Microphone > Allow';
+    } else if (e.error === 'network') {
+      msg = 'مشكلة شبكة مؤقتة؛ سأحاول مرة أخرى.';
+      autoRetrySTT(1500);
+    }
+    assistantReply(msg);
+    sttActive = false; btnMic.classList.remove('active');
+  };
+
+  rec.onend = () => {
+    // Stop visual state; if user still wants STT, we can auto-retry
+    sttActive = false; btnMic.classList.remove('active');
+  };
+
+  return rec;
+}
+
+function autoRetrySTT(delay = 1000) {
+  // rotate language for robustness
+  currentLangIdx = (currentLangIdx + 1) % sttLangs.length;
+  setTimeout(() => { if (userGesture) startSTT(false); }, delay);
+}
+
+async function startSTT(autoRetry = true) {
+  if (!supportsSTT) { assistantReply('التعرف على الصوت غير مدعوم هنا. استخدم Chrome/Edge على سطح المكتب.'); return; }
+  if (!userGesture) { assistantReply('اضغط إرسال أو زر المايك مرة واحدة للسماح بالتشغيل.'); }
+  if (!(await ensureMicPermission())) return;
+
+  recognition = createRecognition();
+  if (!recognition) { assistantReply('تعذر تهيئة التعرف على الصوت في هذا المتصفح.'); return; }
+
+  try { sttActive = true; btnMic.classList.add('active'); recognition.start(); }
+  catch (err) {
+    console.warn('start error', err);
+    if (autoRetry) autoRetrySTT(500); else { sttActive = false; btnMic.classList.remove('active'); assistantReply('تعذر بدء الجلسة الآن. حاول ثانية.'); }
+  }
+}
+
+btnMic.addEventListener('click', () => {
+  userGesture = true;
+  if (sttActive) { try { recognition && recognition.stop(); } catch (_) {} sttActive = false; btnMic.classList.remove('active'); }
+  else { startSTT(true); }
+});
+
+// Resume attempts after tab becomes visible
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && userGesture && !sttActive) {
+    // Attempt a gentle resume
+    setTimeout(() => startSTT(false), 300);
+  }
+});
+
+// Camera preview
+btnCam.addEventListener('click', async () => {
+  const active = btnCam.classList.toggle('active');
+  if (active) {
+    try { camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false }); localVideo.srcObject = camStream; }
+    catch (e) { btnCam.classList.remove('active'); assistantReply('تعذر تشغيل الكاميرا. تحقق من الأذونات أو الجهاز.'); }
+  } else { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream=null; localVideo.srcObject=null; } }
+});
+
+// Screen share
+btnShare.addEventListener('click', async () => {
+  const active = btnShare.classList.toggle('active');
+  if (active) {
+    try { screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }); screenShareContainer.classList.remove('hidden'); screenVideo.srcObject = screenStream; const [track] = screenStream.getVideoTracks(); track.onended = () => stopScreenShare(); }
+    catch (e) { btnShare.classList.remove('active'); assistantReply('تم إلغاء مشاركة الشاشة أو لم يُمنح الإذن.'); }
+  } else { stopScreenShare(); }
+});
+function stopScreenShare() { if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream=null; } screenShareContainer.classList.add('hidden'); screenVideo.srcObject=null; btnShare.classList.remove('active'); }
+
+// Initial greeting
+if (supportsTTS) { window.speechSynthesis.getVoices(); }
+assistantReply('أهلاً بك! اضغط 🎤 مرة للسماح بالمايك، ثم تكلم. يُفضل تشغيل الصفحة عبر http://localhost أو HTTPS.');
+  </script>
+</body>
+</html>
